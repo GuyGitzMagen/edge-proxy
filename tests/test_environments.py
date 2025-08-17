@@ -111,13 +111,13 @@ async def test_get_environment_works_correctly(mocker: MockerFixture):
     # Next, test that get environment return correct document
     assert (
         environment_service.get_environment(
-            settings.environment_key_pairs[0].client_side_key
+            environment_key=settings.environment_key_pairs[0].client_side_key
         )
         == doc_1
     )
     assert (
         environment_service.get_environment(
-            settings.environment_key_pairs[1].client_side_key
+            environment_key=settings.environment_key_pairs[1].client_side_key
         )
         == doc_2
     )
@@ -125,10 +125,10 @@ async def test_get_environment_works_correctly(mocker: MockerFixture):
 
     # Next, let's verify that any additional call to get_environment does not call fetch document
     environment_service.get_environment(
-        settings.environment_key_pairs[0].client_side_key
+        environment_key=settings.environment_key_pairs[0].client_side_key
     )
     environment_service.get_environment(
-        settings.environment_key_pairs[1].client_side_key
+        environment_key=settings.environment_key_pairs[1].client_side_key
     )
     assert mock_client.get.call_count == 2
 
@@ -136,7 +136,7 @@ async def test_get_environment_works_correctly(mocker: MockerFixture):
 def test_get_environment_raises_for_unknown_keys():
     environment_service = EnvironmentService(settings=settings)
     with pytest.raises(FlagsmithUnknownKeyError):
-        environment_service.get_environment("test_env_key_unknown")
+        environment_service.get_environment(environment_key="test_env_key_unknown")
 
 
 @pytest.mark.asyncio
@@ -197,6 +197,41 @@ async def test_refresh_environment_caches_clears_endpoint_caches_if_environment_
 
 
 @pytest.mark.asyncio
+async def test_refresh_environment_caches_sets_last_modified_if_environment_was_cached(
+    mocker: MockerFixture,
+):
+    # Given
+    # An EnvironmentService that saves the last If-Modified-Since request header its client used
+    if_modified_since = ""
+
+    def save_if_modified_since(**kwargs):
+        nonlocal if_modified_since
+        if headers := kwargs.get("headers"):
+            if_modified_since = headers.get("If-Modified-Since")
+        return mocker.MagicMock(
+            text=orjson.dumps(environment_1),
+        )
+
+    mocked_client = mocker.AsyncMock()
+    mocked_client.get.side_effect = save_if_modified_since
+    environment_service = EnvironmentService(settings=settings, client=mocked_client)
+
+    # When
+    # We refresh its environment caches
+    await environment_service.refresh_environment_caches()
+    # Then
+    # No If-Modified-Since request header is sent initially
+    assert not if_modified_since
+
+    # When
+    # We refresh the caches while having an existing valid cache
+    await environment_service.refresh_environment_caches()
+    # Then
+    # If-Modified-Since is set to the environment's updated_at in HTTP date format
+    assert if_modified_since == "Sun, 20 Jul 1969 20:17:40 GMT"
+
+
+@pytest.mark.asyncio
 async def test_get_identity_flags_response_skips_cache_for_different_identity(
     mocker: MockerFixture,
 ) -> None:
@@ -243,9 +278,7 @@ async def test_get_flags_response_data_skips_filter_for_server_key(
     # We create a new settings object that contains a server key as a client_side_key
     api_key = "ser." + environment_1_api_key
     _settings = AppSettings(
-        environment_key_pairs=[
-            {"client_side_key": api_key, "server_side_key": "ser.key"}
-        ]
+        environment_key_pairs=[{"client_side_key": api_key, "server_side_key": api_key}]
     )
 
     mocked_client = mocker.AsyncMock()
@@ -307,9 +340,7 @@ async def test_get_identity_flags_response_skips_filter_for_server_key(
     # We create a new settings object that contains a server key as a client_side_key
     api_key = "ser." + environment_1_api_key
     _settings = AppSettings(
-        environment_key_pairs=[
-            {"client_side_key": api_key, "server_side_key": "ser.key"}
-        ]
+        environment_key_pairs=[{"client_side_key": api_key, "server_side_key": api_key}]
     )
 
     mocked_client = mocker.AsyncMock()

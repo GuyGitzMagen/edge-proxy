@@ -1,8 +1,10 @@
-import typing
+from typing import Any, Optional
 from datetime import datetime
+from email.utils import formatdate
 from functools import lru_cache
 
 import httpx
+import starlette.status
 import structlog
 from flag_engine.engine import (
     get_environment_feature_state,
@@ -22,7 +24,7 @@ from edge_proxy.mappers import (
     map_traits_to_response_data,
 )
 from edge_proxy.models import IdentityWithTraits
-from edge_proxy.settings import AppSettings
+from edge_proxy.settings import AppSettings, EnvironmentKeyPair
 
 logger = structlog.get_logger(__name__)
 
@@ -58,9 +60,7 @@ class EnvironmentService:
         received_error = False
         for key_pair in self.settings.environment_key_pairs:
             try:
-                environment_document = await self._fetch_document(
-                    key_pair.server_side_key
-                )
+                environment_document = await self._fetch_document(key_pair)
                 if self.cache.put_environment(
                     environment_api_key=key_pair.client_side_key,
                     environment_document=environment_document,
@@ -76,8 +76,8 @@ class EnvironmentService:
 
     def get_flags_response_data(
         self, environment_key: str, feature: str = None
-    ) -> dict[str, typing.Any]:
-        environment_document = self.get_environment(environment_key)
+    ) -> dict[str, Any]:
+        environment_document = self.get_environment(environment_key=environment_key)
         environment = EnvironmentModel.model_validate(environment_document)
         is_server_key = environment_key.startswith(SERVER_API_KEY_PREFIX)
 
@@ -105,8 +105,8 @@ class EnvironmentService:
 
     def get_identity_response_data(
         self, input_data: IdentityWithTraits, environment_key: str
-    ) -> dict[str, typing.Any]:
-        environment_document = self.get_environment(environment_key)
+    ) -> dict[str, Any]:
+        environment_document = self.get_environment(environment_key=environment_key)
         environment = EnvironmentModel.model_validate(environment_document)
         is_server_key = environment_key.startswith(SERVER_API_KEY_PREFIX)
 
@@ -137,16 +137,54 @@ class EnvironmentService:
         }
         return data
 
-    def get_environment(self, client_side_key: str) -> dict[str, typing.Any]:
+    def get_environment(
+        self,
+        *,
+        environment_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        if environment_key and environment_key.startswith(SERVER_API_KEY_PREFIX):
+            client_side_key = self._get_client_key_from_server_key(environment_key)
+        else:
+            client_side_key = environment_key
+
         if environment_document := self.cache.get_environment(client_side_key):
             return environment_document
-        raise FlagsmithUnknownKeyError(client_side_key)
 
-    async def _fetch_document(self, server_side_key: str) -> dict[str, typing.Any]:
+        raise FlagsmithUnknownKeyError(environment_key)
+
+    async def _fetch_document(self, key_pair: EnvironmentKeyPair) -> dict[str, Any]:
+        headers = {
+            "X-Environment-Key": key_pair.server_side_key,
+        }
+        environment_document = self.cache.get_environment(
+            environment_api_key=key_pair.client_side_key
+        )
+        if environment_document:
+            updated_at: str = environment_document.get("updated_at")
+            if updated_at:
+                try:
+                    epoch_seconds = datetime.fromisoformat(updated_at).timestamp()
+                    # Same implementation as https://docs.djangoproject.com/en/4.2/ref/utils/#django.utils.http.http_date
+                    headers["If-Modified-Since"] = formatdate(
+                        epoch_seconds, usegmt=True
+                    )
+                except ValueError:
+                    logger.warning(
+                        f"failed to parse updated_at, environment={key_pair.client_side_key} updated_at={updated_at}"
+                    )
+            else:
+                logger.warning(
+                    f"received environment with no updated_at: {key_pair.client_side_key}"
+                )
         response = await self._client.get(
             url=f"{self.settings.api_url}/environment-document/",
-            headers={"X-Environment-Key": server_side_key},
+            headers=headers,
         )
+        if response.status_code == starlette.status.HTTP_304_NOT_MODIFIED:
+            assert environment_document, (
+                f"GET /environment-document returned 304 without a cached document. environment={key_pair.client_side_key}"
+            )
+            return environment_document
         response.raise_for_status()
         return orjson.loads(response.text)
 
@@ -156,3 +194,9 @@ class EnvironmentService:
                 func.cache_clear()
             except AttributeError:
                 pass
+
+    def _get_client_key_from_server_key(self, server_key: str) -> str:
+        for key_pair in self.settings.environment_key_pairs:
+            if key_pair.server_side_key == server_key:
+                return key_pair.client_side_key
+        raise FlagsmithUnknownKeyError(server_key)

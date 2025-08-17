@@ -8,16 +8,14 @@ from typing import Any, Optional
 
 import structlog
 
-from pydantic import AliasChoices, BaseModel, HttpUrl, IPvAnyAddress, Field
+from pydantic import AliasChoices, BaseModel, HttpUrl, IPvAnyAddress, Field, constr
 
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
-
 
 CONFIG_PATH = os.environ.get(
     "CONFIG_PATH",
     default="config.json",
 )
-
 
 logger = structlog.get_logger()
 
@@ -61,12 +59,18 @@ def json_config_settings_source() -> dict[str, Any]:
     at the project's root.
     """
     encoding = "utf-8"
-    return json.loads(Path(CONFIG_PATH).read_text(encoding))
+    try:
+        config = json.loads(Path(CONFIG_PATH).read_text(encoding))
+        logger.info(f"Loaded configuration from {CONFIG_PATH}")
+        return config
+    except FileNotFoundError:
+        logger.info(f"Configuration file at {CONFIG_PATH} not found")
+        return {}
 
 
 class EnvironmentKeyPair(BaseModel):
-    server_side_key: str
-    client_side_key: str
+    server_side_key: constr(pattern=r"ser\.*", strip_whitespace=True)
+    client_side_key: constr(min_length=1, strip_whitespace=True)
 
 
 class EndpointCacheSettings(BaseModel):
@@ -98,6 +102,7 @@ class ServerSettings(BaseModel):
     host: IPvAnyAddress = "0.0.0.0"
     port: int = 8000
     reload: bool = False
+    proxy_headers: bool = False
 
 
 class HealthCheckSettings(BaseModel):
@@ -105,15 +110,8 @@ class HealthCheckSettings(BaseModel):
 
 
 class AppSettings(BaseModel):
-    environment_key_pairs: list[EnvironmentKeyPair] = Field(
-        default_factory=lambda: [
-            EnvironmentKeyPair(
-                server_side_key="ser.environment_key",
-                client_side_key="environment_key",
-            )
-        ]
-    )
-    api_url: HttpUrl = "https://edge.api.flagsmith.com/api/v1"
+    environment_key_pairs: list[EnvironmentKeyPair]
+    api_url: HttpUrl = HttpUrl("https://edge.api.flagsmith.com/api/v1")
     api_poll_frequency_seconds: int = Field(
         default=10,
         validation_alias=AliasChoices(
@@ -136,6 +134,9 @@ class AppSettings(BaseModel):
 
 
 class AppConfig(AppSettings, BaseSettings):
+    class Config:
+        extra = "ignore"
+
     @classmethod
     def settings_customise_sources(
         cls,

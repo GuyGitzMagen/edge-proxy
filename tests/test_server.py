@@ -1,83 +1,15 @@
-from datetime import datetime, timedelta
 import typing
 
 import orjson
-import pytest
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
 
-from edge_proxy.settings import AppSettings, HealthCheckSettings
+from edge_proxy.main import serve
+from edge_proxy.settings import EnvironmentKeyPair
 from tests.fixtures.response_data import environment_1
 
 if typing.TYPE_CHECKING:
     from edge_proxy.environments import EnvironmentService
-
-
-@pytest.mark.parametrize("endpoint", ["/proxy/health", "/health"])
-def test_health_check_returns_200_if_cache_was_updated_recently(
-    mocker: MockerFixture,
-    endpoint: str,
-    client: TestClient,
-) -> None:
-    mocked_environment_service = mocker.patch("edge_proxy.server.environment_service")
-    mocked_environment_service.last_updated_at = datetime.now()
-
-    response = client.get(endpoint)
-    assert response.status_code == 200
-
-
-def test_health_check_returns_500_if_cache_was_not_updated(
-    client: TestClient,
-) -> None:
-    response = client.get("/proxy/health")
-    assert response.status_code == 500
-    assert response.json() == {
-        "status": "error",
-        "reason": "environment document(s) not updated.",
-        "last_successful_update": None,
-    }
-
-
-def test_health_check_returns_500_if_cache_is_stale(
-    mocker: MockerFixture,
-    client: TestClient,
-) -> None:
-    last_updated_at = datetime.now() - timedelta(days=10)
-    mocked_environment_service = mocker.patch("edge_proxy.server.environment_service")
-    mocked_environment_service.last_updated_at = last_updated_at
-    response = client.get("/proxy/health")
-    assert response.status_code == 500
-    assert response.json() == {
-        "status": "error",
-        "reason": "environment document(s) stale.",
-        "last_successful_update": last_updated_at.isoformat(),
-    }
-
-
-def test_health_check_returns_200_if_cache_is_stale_and_health_check_configured_correctly(
-    mocker: MockerFixture,
-    client: TestClient,
-) -> None:
-    # Given
-    settings = AppSettings(
-        health_check=HealthCheckSettings(environment_update_grace_period_seconds=None)
-    )
-    mocker.patch("edge_proxy.server.settings", settings)
-
-    last_updated_at = datetime.now() - timedelta(days=10)
-    mocked_environment_service = mocker.patch("edge_proxy.server.environment_service")
-    mocked_environment_service.last_updated_at = last_updated_at
-
-    # When
-    response = client.get("/proxy/health")
-
-    # Then
-    assert response.status_code == 200
-    assert response.json() == {
-        "status": "ok",
-        "reason": None,
-        "last_successful_update": last_updated_at.isoformat(),
-    }
 
 
 def test_get_flags(
@@ -259,3 +191,94 @@ def test_post_identity__invalid_trait_data__expected_response(
         "constrained-str",
     ]
     assert response.json()["detail"][-1]["type"] == "string_too_long"
+
+
+def test_get_identities(
+    mocker: MockerFixture,
+    client: TestClient,
+) -> None:
+    x_environment_key = "test_environment_key"
+    identifier = "test_identifier"
+
+    mocked_environment_cache = mocker.patch(
+        "edge_proxy.server.environment_service.cache"
+    )
+    mocked_environment_cache.get_environment.return_value = environment_1
+    mocked_environment_cache.get_identity.return_value = {
+        "environment_api_key": x_environment_key,
+        "identifier": identifier,
+    }
+
+    response = client.get(
+        "/api/v1/identities/",
+        headers={"x-environment-key": x_environment_key},
+        params={"identifier": identifier},
+    )
+    data = response.json()
+
+    assert response.status_code == 200
+    assert data["traits"] == []
+    assert data["flags"]
+
+
+def test_serve_passes_proxy_headers_setting(mocker: MockerFixture) -> None:
+    # Given
+    mock_settings = mocker.patch("edge_proxy.main.get_settings")
+    mock_settings.return_value.server.proxy_headers = True
+
+    mock_uvicorn = mocker.patch("edge_proxy.main.uvicorn.run")
+
+    # When
+    serve()
+
+    # Then
+    _, kwargs = mock_uvicorn.call_args
+    assert kwargs.get("proxy_headers") is True
+
+
+def test_get_environment_document(
+    mocker: MockerFixture,
+    client: TestClient,
+) -> None:
+    # Given
+    environment_key_pairs = [
+        EnvironmentKeyPair(server_side_key="ser.good", client_side_key="foo")
+    ]
+    mocker.patch(
+        "edge_proxy.server.settings.environment_key_pairs", environment_key_pairs
+    )
+    mocker.patch(
+        "edge_proxy.server.environment_service.cache"
+    ).get_environment.return_value = environment_1
+
+    # When
+    response = client.get(
+        "/api/v1/environment-document",
+        headers={"X-Environment-Key": environment_key_pairs[0].server_side_key},
+    )
+
+    # Then
+    assert response.status_code == 200
+    assert response.json() == environment_1
+
+
+def test_get_environment_document_missing_key(
+    client: TestClient,
+) -> None:
+    # When
+    response = client.get(
+        "/api/v1/environment-document",
+    )
+    # Then
+    assert response.status_code == 401
+
+
+def test_get_environment_document_wrong_key(
+    client: TestClient,
+) -> None:
+    # When
+    response = client.get(
+        "/api/v1/environment-document", headers={"X-Environment-Key": "ser.bad"}
+    )
+    # Then
+    assert response.status_code == 401

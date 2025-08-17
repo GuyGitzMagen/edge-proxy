@@ -1,14 +1,14 @@
 from datetime import datetime, timedelta
+import asyncio
 
 import httpx
-import structlog
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import ORJSONResponse, Response
 
 from edge_proxy.health_check.responses import HealthCheckResponse
-from fastapi_utils.tasks import repeat_every
 
 from edge_proxy.cache import LocalMemEnvironmentsCache
 from edge_proxy.environments import EnvironmentService
@@ -21,10 +21,29 @@ settings = get_settings()
 setup_logging(settings.logging)
 environment_service = EnvironmentService(
     LocalMemEnvironmentsCache(),
-    httpx.AsyncClient(timeout=settings.api_poll_timeout_seconds),
+    httpx.AsyncClient(
+        timeout=settings.api_poll_timeout_seconds,
+        follow_redirects=True,
+    ),
     settings,
 )
-app = FastAPI()
+
+
+async def poll_environments():
+    while True:
+        await environment_service.refresh_environment_caches()
+        await asyncio.sleep(settings.api_poll_frequency_seconds)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await environment_service.refresh_environment_caches()
+    poll = asyncio.create_task(poll_environments())
+    yield
+    poll.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 @app.exception_handler(FlagsmithUnknownKeyError)
@@ -40,11 +59,12 @@ async def unknown_key_error(request, exc):
 
 @app.get("/health", response_class=ORJSONResponse, deprecated=True)
 @app.get("/proxy/health", response_class=ORJSONResponse)
+@app.get("/proxy/health/readiness", response_class=ORJSONResponse)
 async def health_check():
     last_updated_at = environment_service.last_updated_at
     if not last_updated_at:
         return HealthCheckResponse(
-            status_code=500,
+            status_code=503,
             status="error",
             reason="environment document(s) not updated.",
             last_successful_update=None,
@@ -58,13 +78,18 @@ async def health_check():
         )
         if last_updated_at < threshold:
             return HealthCheckResponse(
-                status_code=500,
+                status_code=503,
                 status="error",
                 reason="environment document(s) stale.",
                 last_successful_update=last_updated_at,
             )
 
     return HealthCheckResponse(last_successful_update=last_updated_at)
+
+
+@app.get("/proxy/health/liveness")
+async def liveness_check():
+    return Response(status_code=200)
 
 
 @app.get("/api/v1/flags/", response_class=ORJSONResponse)
@@ -92,14 +117,26 @@ async def identity(
     return ORJSONResponse(data)
 
 
-@app.on_event("startup")
-@repeat_every(
-    seconds=settings.api_poll_frequency_seconds,
-    raise_exceptions=True,
-    logger=structlog.get_logger(__name__),
-)
-async def refresh_cache():
-    await environment_service.refresh_environment_caches()
+@app.get("/api/v1/identities/", response_class=ORJSONResponse)
+async def get_identities(
+    identifier: str,
+    x_environment_key: str = Header(None),
+) -> ORJSONResponse:
+    data = environment_service.get_identity_response_data(
+        IdentityWithTraits(identifier=identifier), x_environment_key
+    )
+    return ORJSONResponse(data)
+
+
+@app.get("/api/v1/environment-document", response_class=ORJSONResponse)
+async def environment_document(
+    x_environment_key: str = Header(None),
+) -> ORJSONResponse:
+    if environment_doc := environment_service.get_environment(
+        environment_key=x_environment_key,
+    ):
+        return ORJSONResponse(environment_doc)
+    return ORJSONResponse(status_code=401, content=None)
 
 
 app.add_middleware(
